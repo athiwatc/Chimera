@@ -201,47 +201,65 @@ async fn response_json(mut response: reqwest::Response) -> Result<Value> {
 fn in_project(session: &Value, project: &Path) -> bool {
     session["location"]["directory"]
         .as_str()
-        .is_some_and(|path| Path::new(path) == project)
+        .is_some_and(|path| crate::model::same_project(path, project))
 }
 
-fn message(entry: &Value) -> Option<Message> {
+fn message(entry: &Value) -> Option<(&'static str, String)> {
     let (role, text) = match entry["type"].as_str()? {
         "user" => ("user", entry["text"].as_str()?.to_owned()),
         "assistant" => ("assistant", message_text(&entry["content"])),
         _ => return None,
     };
-    (!text.is_empty()).then_some(Message { role, text })
+    (!text.is_empty()).then_some((role, text))
 }
 
-pub async fn list(binary: &OsStr, project: &Path, limit: usize) -> Result<Vec<Session>> {
+pub async fn list(
+    binary: &OsStr,
+    project: &Path,
+    limit: usize,
+    cursor: Option<&str>,
+    spelling: &crate::discovery::Spelling<'_>,
+) -> Result<(Vec<Session>, Option<String>)> {
     let server = Server::start(binary, project).await?;
     let list = send(
         server
             .get("/api/session")
             .query(&[(
                 "directory",
-                project.to_str().context("Invalid project path.")?,
+                spelling.query.to_str().context("Invalid project path.")?,
             )])
-            .query(&[("limit", limit)]),
+            .query(&[("limit", limit)])
+            .query(
+                &cursor
+                    .map(|c| ("cursor", c))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            ),
     )
     .await?;
     let entries = list["data"]
         .as_array()
         .context("OpenCode returned an invalid session list.")?;
-    Ok(entries
-        .iter()
-        .filter(|entry| in_project(entry, project))
-        .filter_map(|entry| {
-            let id = entry["id"].as_str().filter(|id| valid_session_id(id))?;
-            let updated =
-                DateTime::<Utc>::from_timestamp_millis(entry["time"]["updated"].as_i64()?)?;
-            Some(Session {
-                id: id.to_owned(),
-                title: excerpt(entry["title"].as_str().unwrap_or_default(), 240),
-                updated_at: updated.to_rfc3339_opts(SecondsFormat::Millis, true),
+    Ok((
+        entries
+            .iter()
+            .filter(|entry| {
+                in_project(entry, project)
+                    && spelling.includes(entry["location"]["directory"].as_str())
             })
-        })
-        .collect())
+            .filter_map(|entry| {
+                let id = entry["id"].as_str().filter(|id| valid_session_id(id))?;
+                let updated =
+                    DateTime::<Utc>::from_timestamp_millis(entry["time"]["updated"].as_i64()?)?;
+                Some(Session {
+                    id: id.to_owned(),
+                    title: excerpt(entry["title"].as_str().unwrap_or_default(), 240),
+                    updated_at: updated.to_rfc3339_opts(SecondsFormat::Millis, true),
+                })
+            })
+            .collect(),
+        list["cursor"]["next"].as_str().map(str::to_owned),
+    ))
 }
 
 pub async fn read(
@@ -250,6 +268,7 @@ pub async fn read(
     id: &str,
     limit: usize,
     cursor: Option<&str>,
+    selection: Option<(&str, usize)>,
 ) -> Result<Page> {
     let server = Server::start(binary, project).await?;
     server.session(project, id).await?;
@@ -257,13 +276,21 @@ pub async fn read(
     let entries = page["data"]
         .as_array()
         .context("OpenCode returned an invalid history page.")?;
+    ensure!(
+        entries.len() <= limit,
+        "Harness exceeded the requested transcript page size."
+    );
     let messages = entries
         .iter()
         .rev()
-        .filter_map(message)
-        .map(|mut entry| {
-            entry.text = excerpt(&entry.text, 3000);
-            entry
+        .filter_map(|entry| {
+            let (role, text) = message(entry)?;
+            Some(Message::chunk(
+                role,
+                entry["id"].as_str().unwrap_or_default(),
+                &text,
+                selection,
+            ))
         })
         .collect();
     Ok(Page {
@@ -273,7 +300,12 @@ pub async fn read(
     })
 }
 
-pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<Delegation> {
+pub async fn delegate(
+    binary: &OsStr,
+    project: &Path,
+    prompt: &str,
+    operation: &mut crate::operation::Operation,
+) -> Result<Delegation> {
     let mut server = Server::start(binary, project).await?;
     // OpenCode evaluates session rules after agent rules. The last match wins.
     let permissions = json!([
@@ -297,6 +329,7 @@ pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<De
         .as_str()
         .filter(|id| valid_session_id(id))
         .context("OpenCode returned an invalid session ID.")?;
+    operation.update("completionUnknown", Some(id))?;
     server
         .post(&format!("/api/session/{id}/prompt"), json!({"text":prompt}))
         .await?;
@@ -318,6 +351,6 @@ pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<De
     server._child.finish().await;
     Ok(Delegation {
         session_id: id.to_owned(),
-        text: excerpt(&answer.text, 16000),
+        text: excerpt(&answer.1, 16000),
     })
 }

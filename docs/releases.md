@@ -51,44 +51,38 @@ chmod +x "$DEST/chimera"
 "$DEST/chimera" --help
 "$DEST/chimera" register --help
 
-LINK="$BIN_DIR/chimera"
-if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
-  echo "Refusing to overwrite non-symlink $LINK" >&2
-  exit 1
+LIVE="$BIN_DIR/chimera"
+# Only replace a binary previously installed by these steps.
+if [ -e "$LIVE" ] || [ -L "$LIVE" ]; then
+  test -f "$ROOT/installed-version"
+  PREVIOUS=$(cat "$ROOT/installed-version")
+  cmp "$LIVE" "$ROOT/$PREVIOUS/chimera"
 fi
-if [ -L "$LINK" ]; then
-  case "$(readlink "$LINK")" in
-    "$ROOT"/*/chimera) ;;
-    *) echo "Refusing to replace unrelated symlink $LINK" >&2; exit 1 ;;
-  esac
-fi
-ln -s "$DEST/chimera" "$BIN_DIR/.chimera-next-$$"
-mv -f "$BIN_DIR/.chimera-next-$$" "$LINK"
-"$LINK" --help
+STAGE=$(mktemp "$BIN_DIR/.chimera.XXXXXX")
+install -m 755 "$DEST/chimera" "$STAGE"
+mv -f "$STAGE" "$LIVE"
+printf '%s\n' "$VERSION" > "$ROOT/installed-version"
+"$LIVE" --help
 ```
 
-Ensure `$HOME/.local/bin` is on your shell's `PATH`. On systems where replacing a symlink with `mv` behaves differently, use a verified atomic rename or perform the final switch while clients are stopped. `mv` on a POSIX system replaces a file/symlink in the same directory atomically.
-
-Register once with `"$HOME/.local/bin/chimera" register` from the project directory. Chimera records its absolute executable path. Later upgrades only switch the symlink and **do not** re-register or rewrite configuration. Existing registrations that point directly to a source checkout must be migrated intentionally with `register`, after examining their target project/scope. Restart MCP clients after switching versions.
+Add `$HOME/.local/bin` to your PATH. Register once with `"$HOME/.local/bin/chimera" register` from the project directory. Registration resolves the executable to its absolute path. Upgrades replace the regular file at that same location. Restart MCP clients after upgrading.
 
 ### Roll back (Linux/macOS)
 
-Keep previously installed version directories. Stop any running Chimera clients, and repoint the symlink to a previously installed and tested version:
+Stop running clients and restore a verified version from the installation directory.
 
 ```bash
 set -euo pipefail
-OLD=v0.1.0 # version you previously installed
+OLD=v0.1.0
 ROOT="$HOME/.local/opt/chimera"
 BIN_DIR="$HOME/.local/bin"
-test -x "$ROOT/$OLD/chimera"
-test -L "$BIN_DIR/chimera"
-case "$(readlink "$BIN_DIR/chimera")" in "$ROOT"/*/chimera) ;; *) exit 1 ;; esac
-ln -s "$ROOT/$OLD/chimera" "$BIN_DIR/.chimera-rollback-$$"
-mv -f "$BIN_DIR/.chimera-rollback-$$" "$BIN_DIR/chimera"
+cmp "$BIN_DIR/chimera" "$ROOT/$(cat "$ROOT/installed-version")/chimera"
+STAGE=$(mktemp "$BIN_DIR/.chimera.XXXXXX")
+install -m 755 "$ROOT/$OLD/chimera" "$STAGE"
+mv -f "$STAGE" "$BIN_DIR/chimera"
+printf '%s\n' "$OLD" > "$ROOT/installed-version"
 "$BIN_DIR/chimera" --help
 ```
-
-A rollback changes only the executable, not MCP registration or user settings. No configuration migration is performed by this installer.
 
 ## Windows x86_64 PowerShell installation
 

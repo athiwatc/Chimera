@@ -43,10 +43,9 @@ chimera register --agent opencode --project /absolute/path/to/project
 ```
 
 `--project` accepts relative paths and overrides `CHIMERA_PROJECT`. If neither is
-set, Chimera uses the current directory. Non-interactive runs require `--agent`.
+set, project-local registration uses the current directory. The picker shows the resolved directory and lets you enter a different one before saving. Non-interactive runs require `--agent`.
 
-- Codex uses its global `mcp add` command and honors `CHIMERA_CODEX_BIN`. Running
-  it again points that global registration at the selected project.
+- Codex uses its global `mcp add` command and honors `CHIMERA_CODEX_BIN`. With no project override, Chimera asks the client for its workspace on each tool call. Automatic context requires exactly one local file URI from an MCP client advertising roots. For clients or versions without roots, or multi-root workspaces, run `chimera register --agent codex --project DIRECTORY` to pin a checkout.
 - Claude Code uses `mcp add` with local scope in the selected project and honors
   `CHIMERA_CLAUDE_BIN`.
 - OpenCode adds the entry to the project's `opencode.json` or `opencode.jsonc`,
@@ -54,7 +53,7 @@ set, Chimera uses the current directory. Non-interactive runs require `--agent`.
   files exist, the config is invalid, or another `chimera` entry is present
   with different settings.
 
-Run `chimera register --help` for options.
+Run `chimera doctor --project DIRECTORY` to check local CLI versions, compatibility and registration. Use `--json` for a redacted report. A null result means the check was unavailable. The probes use local CLI help, schema and registration metadata, without model requests.
 
 Register Chimera in Codex with this command.
 
@@ -92,15 +91,23 @@ Start a new client session after registering the server. Try asking it to list r
 
 | Tool | What it does |
 | --- | --- |
-| `list_sessions` | Lists recent session IDs and titles from `harness: "claude"`, `"codex"`, or `"opencode"`. Use `archived: true` to list archived Codex sessions. |
+| `list_sessions` | Lists a bounded page of session IDs and titles from `harness: "claude"`, `"codex"`, or `"opencode"`. Use `archived: true` to list archived Codex sessions. |
 | `read_session` | Reads one page of a session by ID. Follow `nextCursor` while it is present, even when a page is empty. Claude Code pages start at the beginning. Codex and OpenCode pages start at the end. Messages within each page appear in chronological order. |
 | `delegate_task` | Sends a self-contained prompt to a fresh read-only agent and returns its answer and session ID. One delegation runs at a time per server. The default timeout is 45 seconds and the tool accepts up to 180 seconds, subject to the MCP client’s own timeout. |
+
+Omit `harness` in `list_sessions` for a combined view. Results are ordered by update time, with harness and session ID breaking ties. Each row identifies its harness. Use `title` for a case-insensitive substring search. Pass `nextCursor` as `cursor` with the same project and filters, even after an empty page. Check `errors` for unavailable providers. Archived discovery works for Codex and reports unsupported providers in combined searches.
+
+When a message has `truncated: true`, repeat the same `read_session` call (including its input cursor and limit), adding the returned `messageRef` and `nextOffset` as `offset`. Append each chunk until `nextOffset` is null. If new entries moved the message, locate its reference again.
+
+Delegation returns `status` and the harness session ID as soon as it is known on return. A busy server reports `notStarted`. A timeout or cancellation after dispatch reports `completionUnknown`. If the client discarded the response, repeat the same prompt, harness and optional `requestKey` to retrieve the receipt. Use `read_session` with the ID before deciding whether to start another paid turn. Without an ID, search recent sessions for the project. To deliberately start a fresh operation, supply a new `requestKey`. Receipts survive server restarts under `~/.chimera/operations` or `$CHIMERA_STATE_DIR/operations`. They store status and session IDs. The answer text lives in the harness history.
+
+For history recorded under a symlink, supply that project spelling at startup. Chimera verifies the recorded directory against the canonical checkout before exposing messages. Restore a missing alias before retrying.
 
 Try “Open the most recent Claude Code chat for this project and summarize the decisions.” For delegation, try “Ask Codex to read this project and explain where its configuration is loaded.” The delegate returns findings to the calling agent.
 
 ## Scope and authentication
 
-History calls use only persisted sessions whose recorded working directory matches the configured project. Configure a worktree separately to see its chats. History returns user and assistant text, omits tool calls and results, and clips long messages. Chimera does not send history to the destination harness when delegating. The calling agent chooses what to include in the task.
+History calls use only persisted sessions whose recorded working directory matches the configured project. Configure a worktree separately to see its chats. History returns user and assistant text, omits tool calls and results, and previews long messages in chunks of 3,000 Unicode characters. Chimera does not send history to the destination harness when delegating. The calling agent chooses what to include in the task.
 
 Delegation uses the destination harness's model provider and can incur charges. Authenticate the destination harness or configure its provider credentials in the server environment. Claude Code runs in restricted mode with `Read`, `Glob`, and `Grep` confined to its working directory. OpenCode uses session permissions that allow `read`, `glob`, and `grep` and deny other actions. Codex runs with a read-only sandbox and approval requests disabled. Its sandbox can read files elsewhere on the machine. Use a trusted checkout and review what you share in the prompt.
 

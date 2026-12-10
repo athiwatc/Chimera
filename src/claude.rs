@@ -34,7 +34,7 @@ struct Transcript {
 struct Entry {
     parent: Option<String>,
     role: Option<&'static str>,
-    text: String,
+    message: Option<Message>,
 }
 
 impl History {
@@ -44,21 +44,29 @@ impl History {
         }
     }
 
-    async fn files(&self, project: &Path, session_id: Option<&str>) -> Result<Vec<TranscriptFile>> {
+    async fn files(
+        &self,
+        project: &Path,
+        alias: &Path,
+        session_id: Option<&str>,
+    ) -> Result<Vec<TranscriptFile>> {
         let projects = self
             .projects
             .as_ref()
             .context("Set CLAUDE_CONFIG_DIR to locate Claude Code history.")?;
         // Claude replaces non-alphanumeric characters and shortens long bucket names with a hash.
-        let slug: String = project
-            .to_string_lossy()
-            .encode_utf16()
-            .map(|unit| {
-                char::from_u32(u32::from(unit))
-                    .filter(char::is_ascii_alphanumeric)
-                    .unwrap_or('-')
-            })
-            .collect();
+        let slug_for = |project: &Path| -> String {
+            project
+                .to_string_lossy()
+                .encode_utf16()
+                .map(|unit| {
+                    char::from_u32(u32::from(unit))
+                        .filter(char::is_ascii_alphanumeric)
+                        .unwrap_or('-')
+                })
+                .collect()
+        };
+        let slugs = [slug_for(project), slug_for(alias)];
         let mut dirs = match fs::read_dir(projects).await {
             Ok(dirs) => dirs,
             Err(error) if missing(&error) => return Ok(Vec::new()),
@@ -70,8 +78,12 @@ impl History {
         while let Some(dir) = dirs.next_entry().await? {
             let name = dir.file_name();
             let name = name.to_string_lossy();
-            let matches = name == slug || (slug.len() > 200 && name.starts_with(&slug[..180]));
-            if !matches || !dir.file_type().await?.is_dir() {
+            let matches = slugs.iter().any(|slug| {
+                name == slug.as_str() || (slug.len() > 200 && name.starts_with(&slug[..180]))
+            });
+            if !dir.file_type().await?.is_dir()
+                || (!matches && !indexed_project(&dir.path(), project).await)
+            {
                 continue;
             }
             if let Some(id) = session_id {
@@ -104,10 +116,24 @@ impl History {
         Ok(files)
     }
 
-    pub async fn list(&self, project: &Path, limit: usize) -> Result<Vec<Session>> {
+    pub async fn list(
+        &self,
+        project: &Path,
+        alias: &Path,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Session>, Option<String>)> {
         let mut sessions = Vec::new();
-        for file in self.files(project, None).await? {
-            if let Some(transcript) = read_transcript(&file, project, false).await? {
+        let offset = cursor
+            .unwrap_or("0")
+            .parse::<usize>()
+            .context("Invalid Claude discovery cursor.")?;
+        let files = self.files(project, alias, None).await?;
+        let total = files.len();
+        let mut next = offset;
+        for file in files.into_iter().skip(offset).take(50) {
+            next += 1;
+            if let Some(transcript) = read_transcript(&file, project, false, None).await? {
                 sessions.push(Session {
                     id: file.id,
                     title: transcript.title,
@@ -119,15 +145,17 @@ impl History {
                 }
             }
         }
-        Ok(sessions)
+        Ok((sessions, (next < total).then(|| next.to_string())))
     }
 
     pub async fn read(
         &self,
         project: &Path,
+        alias: &Path,
         session_id: &str,
         limit: usize,
         cursor: Option<&str>,
+        selection: Option<(&str, usize)>,
     ) -> Result<Page> {
         let offset = match cursor {
             None => 0,
@@ -140,13 +168,35 @@ impl History {
             }
             Some(_) => bail!("Use the nextCursor returned by Claude Code for this session."),
         };
-        for file in self.files(project, Some(session_id)).await? {
-            if let Some(transcript) = read_transcript(&file, project, true).await? {
+        for file in self.files(project, alias, Some(session_id)).await? {
+            if let Some(transcript) = read_transcript(&file, project, true, selection).await? {
                 return Ok(transcript.page(offset, limit));
             }
         }
         bail!("{SESSION_NOT_FOUND}");
     }
+}
+
+// Some Claude versions record the original directory in bucket metadata.
+// Inspect only that field before opening any transcript from an alias bucket.
+async fn indexed_project(bucket: &Path, project: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Index {
+        #[serde(rename = "originalPath")]
+        original_path: String,
+    }
+    let path = bucket.join("sessions-index.json");
+    let Ok(metadata) = fs::symlink_metadata(&path).await else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(data) = fs::read(path).await else {
+        return false;
+    };
+    serde_json::from_slice::<Index>(&data)
+        .is_ok_and(|index| crate::model::same_project(&index.original_path, project))
 }
 
 async fn transcript_file(path: PathBuf, id: String) -> Result<Option<TranscriptFile>> {
@@ -166,6 +216,7 @@ async fn read_transcript(
     file: &TranscriptFile,
     project: &Path,
     include_history: bool,
+    selection: Option<(&str, usize)>,
 ) -> Result<Option<Transcript>> {
     let file_handle = match File::open(&file.path).await {
         Ok(file) => file,
@@ -186,7 +237,7 @@ async fn read_transcript(
         let kind = record["type"].as_str().unwrap_or_default();
         let main_message = matches!(kind, "user" | "assistant");
         if main_message && let Some(cwd) = record["cwd"].as_str() {
-            if Path::new(cwd) != project {
+            if !crate::model::same_project(cwd, project) {
                 return Ok(None);
             }
             verified = true;
@@ -214,11 +265,21 @@ async fn read_transcript(
             "assistant" => Some("assistant"),
             _ => None,
         };
-        let mut text = String::new();
-        if role.is_some() && (include_history || (kind == "user" && first_prompt.is_empty())) {
-            text = excerpt(&message_text(&record["message"]["content"]), 3000);
+        let mut message = None;
+        if let Some(role) = role
+            && (include_history || (kind == "user" && first_prompt.is_empty()))
+        {
+            let text = message_text(&record["message"]["content"]);
             if kind == "user" && first_prompt.is_empty() && !text.trim().is_empty() {
                 first_prompt = excerpt(&text, 240);
+            }
+            if !text.is_empty() {
+                message = Some(Message::chunk(
+                    role,
+                    record["uuid"].as_str().unwrap_or_default(),
+                    &text,
+                    selection,
+                ));
             }
         }
         if include_history && let Some(uuid) = record["uuid"].as_str() {
@@ -226,9 +287,14 @@ async fn read_transcript(
                 .as_str()
                 .or(record["logicalParentUuid"].as_str())
                 .map(str::to_owned);
-            transcript
-                .entries
-                .insert(uuid.to_owned(), Entry { parent, role, text });
+            transcript.entries.insert(
+                uuid.to_owned(),
+                Entry {
+                    parent,
+                    role,
+                    message,
+                },
+            );
             if role.is_some() {
                 transcript.leaf = Some(uuid.to_owned());
             }
@@ -251,11 +317,8 @@ impl Transcript {
         // Removing visited entries handles cycles in damaged transcripts and ignores old branches.
         while let Some(entry) = current.and_then(|uuid| self.entries.remove(&uuid)) {
             current = entry.parent;
-            if let Some(role) = entry.role {
-                entries.push(Message {
-                    role,
-                    text: entry.text,
-                });
+            if entry.role.is_some() {
+                entries.push(entry.message);
             }
         }
         let total = entries.len();
@@ -264,7 +327,7 @@ impl Transcript {
             .rev()
             .skip(offset)
             .take(limit)
-            .filter(|message| !message.text.is_empty())
+            .flatten()
             .collect();
         let next = offset.saturating_add(limit);
         Page {
@@ -275,7 +338,12 @@ impl Transcript {
     }
 }
 
-pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<Delegation> {
+pub async fn delegate(
+    binary: &OsStr,
+    project: &Path,
+    prompt: &str,
+    operation: &mut crate::operation::Operation,
+) -> Result<Delegation> {
     let args = [
         "--print",
         "--input-format",
@@ -301,6 +369,7 @@ pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<De
         "12",
     ];
     let mut process = HarnessProcess::spawn(binary, project, &args, "Claude Code")?;
+    operation.update("completionUnknown", None)?;
     process
         .send(&json!({
             "type": "user", "session_id": "", "parent_tool_use_id": null,
@@ -310,6 +379,13 @@ pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<De
     process.close_input();
     let mut result = None;
     while let Some(frame) = process.frame().await? {
+        if let Some(id) = frame["session_id"]
+            .as_str()
+            .filter(|id| valid_session_id(id))
+            && operation.result()["sessionId"] != id
+        {
+            operation.update("completionUnknown", Some(id))?;
+        }
         if frame["type"] == "result" {
             result = Some(frame);
         }

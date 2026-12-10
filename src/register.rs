@@ -13,7 +13,7 @@ use serde_json::{Value, json as json_value};
 pub const HELP: &str =
     "Usage: chimera register [--agent <codex|claude|opencode>] [--project <directory>]
 Register Chimera in one agent. Without --agent, choose interactively.
-Project defaults to CHIMERA_PROJECT, then the current directory.
+Project-local setup defaults to CHIMERA_PROJECT, then the current directory. Unpinned Codex registration uses client workspace roots.
 Codex uses global scope. Claude and OpenCode use project scope.
 Use q, EOF, or Ctrl+C to cancel the picker without making changes.";
 
@@ -108,10 +108,14 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             }
         }
     }
-    let project = project
+    let pinned = project.is_some() || env::var_os("CHIMERA_PROJECT").is_some();
+    let interactive = agent.is_none();
+    let selected = project
         .or_else(|| env::var_os("CHIMERA_PROJECT"))
         .map(PathBuf::from)
-        .map_or_else(env::current_dir, Ok)?
+        .map_or_else(env::current_dir, Ok)?;
+    let mut alias = std::path::absolute(&selected)?;
+    let mut project = alias
         .canonicalize()
         .context("Could not resolve the project directory.")?;
     ensure!(project.is_dir(), "The project path must be a directory.");
@@ -132,12 +136,41 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             }
         }
     };
+    if interactive && (pinned || agent != Agent::Codex) {
+        eprint!(
+            "Project {} (Enter to save, new path to change, q to cancel): ",
+            project.display()
+        );
+        io::stderr().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 || line.trim() == "q" {
+            return Ok(());
+        }
+        if !line.trim().is_empty() {
+            alias = std::path::absolute(line.trim())?;
+            project = alias.canonicalize().context("Could not resolve project.")?;
+            ensure!(
+                project.is_dir() && project.to_str().is_some(),
+                "Choose a Unicode directory."
+            );
+        }
+    }
+    // Keep an explicitly supplied symlink spelling for harness history lookups.
+    let registration_path = if alias
+        .ancestors()
+        .any(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()))
+    {
+        &alias
+    } else {
+        &project
+    };
+    let automatic = agent == Agent::Codex && !pinned;
     let executable = env::current_exe()
         .context("Could not locate the Chimera executable.")?
         .canonicalize()
         .context("Could not resolve the Chimera executable.")?;
     match agent {
-        Agent::Opencode => register_opencode(&project, &executable)?,
+        Agent::Opencode => register_opencode(registration_path, &executable)?,
         Agent::Codex | Agent::Claude => {
             let (variable, default) = match agent {
                 Agent::Codex => ("CHIMERA_CODEX_BIN", "codex"),
@@ -151,21 +184,24 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             if agent == Agent::Claude {
                 command.args(["--scope", "local", "--transport", "stdio"]);
             }
-            let status = command
-                .arg("chimera")
-                .arg("--")
-                .arg(&executable)
-                .arg("--project")
-                .arg(&project)
-                .status()
-                .with_context(|| {
-                    format!("Could not run {default}. Install it or set {variable}.")
-                })?;
+            command.arg("chimera").arg("--").arg(&executable);
+            if !automatic {
+                command.arg("--project").arg(registration_path);
+            }
+            let status = command.status().with_context(|| {
+                format!("Could not run {default}. Install it or set {variable}.")
+            })?;
             ensure!(
                 status.success(),
                 "{default} registration failed ({status})."
             );
         }
+    }
+    if automatic {
+        println!(
+            "Registered Chimera globally. Open one workspace with MCP roots support, or pin a project with chimera register --agent codex --project DIRECTORY."
+        );
+        return Ok(());
     }
     println!(
         "Registered Chimera in {} for {}. Start a new client session.",

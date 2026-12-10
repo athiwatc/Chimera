@@ -105,7 +105,7 @@ fn reject_server_request(frame: &Value) -> Result<()> {
 fn in_project(thread: &Value, project: &Path) -> bool {
     thread["cwd"]
         .as_str()
-        .is_some_and(|cwd| Path::new(cwd) == project)
+        .is_some_and(|cwd| crate::model::same_project(cwd, project))
 }
 
 pub async fn list(
@@ -113,13 +113,15 @@ pub async fn list(
     project: &Path,
     limit: usize,
     archived: bool,
-) -> Result<Vec<Session>> {
+    cursor: Option<&str>,
+    spelling: &crate::discovery::Spelling<'_>,
+) -> Result<(Vec<Session>, Option<String>)> {
     let mut server = AppServer::connect(binary, project, false).await?;
     let result = server
         .request(
             "thread/list",
             json!({
-                "cwd": project, "limit": limit, "archived": archived, "sortKey": "updated_at",
+                "cwd": spelling.query, "cursor": cursor, "limit": limit, "archived": archived, "sortKey": "updated_at",
                 "modelProviders": [], "sourceKinds": ["cli", "vscode", "exec", "appServer"]
             }),
         )
@@ -127,23 +129,31 @@ pub async fn list(
     let threads = result["data"]
         .as_array()
         .context("Codex App Server returned an invalid session list.")?;
-    Ok(threads
-        .iter()
-        .filter(|thread| in_project(thread, project))
-        .filter_map(|thread| {
-            let timestamp = DateTime::<Utc>::from_timestamp(thread["updatedAt"].as_i64()?, 0)?;
-            let title = thread["name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .or_else(|| thread["preview"].as_str())
-                .unwrap_or_default();
-            Some(Session {
-                id: thread["id"].as_str()?.to_owned(),
-                title: excerpt(title, 240),
-                updated_at: timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
+    Ok((
+        threads
+            .iter()
+            .filter(|thread| {
+                in_project(thread, project) && spelling.includes(thread["cwd"].as_str())
             })
-        })
-        .collect())
+            .filter_map(|thread| {
+                let timestamp = DateTime::<Utc>::from_timestamp(thread["updatedAt"].as_i64()?, 0)?;
+                let title = thread["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| thread["preview"].as_str())
+                    .unwrap_or_default();
+                Some(Session {
+                    id: thread["id"]
+                        .as_str()
+                        .filter(|id| crate::model::valid_session_id(id))?
+                        .to_owned(),
+                    title: excerpt(title, 240),
+                    updated_at: timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
+                })
+            })
+            .collect(),
+        result["nextCursor"].as_str().map(str::to_owned),
+    ))
 }
 
 pub async fn read(
@@ -152,6 +162,7 @@ pub async fn read(
     session_id: &str,
     limit: usize,
     cursor: Option<&str>,
+    selection: Option<(&str, usize)>,
 ) -> Result<Page> {
     let mut server = AppServer::connect(binary, project, false).await?;
     let result = server
@@ -175,6 +186,10 @@ pub async fn read(
     let entries = page["data"]
         .as_array()
         .context("Codex App Server returned an invalid history page.")?;
+    ensure!(
+        entries.len() <= limit,
+        "Harness exceeded the requested transcript page size."
+    );
     let messages = entries
         .iter()
         .rev()
@@ -185,9 +200,13 @@ pub async fn read(
                 "agentMessage" => ("assistant", item["text"].as_str()?.to_owned()),
                 _ => return None,
             };
-            (!text.is_empty()).then(|| Message {
-                role,
-                text: excerpt(&text, 3000),
+            (!text.is_empty()).then(|| {
+                Message::chunk(
+                    role,
+                    item["id"].as_str().unwrap_or_default(),
+                    &text,
+                    selection,
+                )
             })
         })
         .collect();
@@ -198,7 +217,12 @@ pub async fn read(
     })
 }
 
-pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<Delegation> {
+pub async fn delegate(
+    binary: &OsStr,
+    project: &Path,
+    prompt: &str,
+    operation: &mut crate::operation::Operation,
+) -> Result<Delegation> {
     let mut server = AppServer::connect(binary, project, true).await?;
     let config = server
         .request("config/read", json!({"cwd":project,"includeLayers":false}))
@@ -232,6 +256,7 @@ pub async fn delegate(binary: &OsStr, project: &Path, prompt: &str) -> Result<De
     let session_id = started["thread"]["id"]
         .as_str()
         .context("Codex returned no session ID.")?;
+    operation.update("completionUnknown", Some(session_id))?;
     let turn = server
         .request(
             "turn/start",

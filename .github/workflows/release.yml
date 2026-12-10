@@ -72,7 +72,7 @@ jobs:
               .status == "completed" and
               .conclusion == "success" and
               .repository.full_name == $repo and
-              (.path | startswith(".github/workflows/ci.yml@refs/tags/" + $tag))
+              (.path == ".github/workflows/ci.yml" or .path == (".github/workflows/ci.yml@refs/tags/" + $tag))
             '
 
           # Never replace an existing release or any of its assets.

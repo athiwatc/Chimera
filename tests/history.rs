@@ -179,7 +179,7 @@ fn pages_local_history_and_excludes_colliding_projects_and_abandoned_branches() 
     );
     assert_eq!(
         first["structuredContent"]["messages"],
-        json!([{"role": "user", "text": "What changed?"}])
+        json!([{"role": "user", "text": "What changed?", "messageRef":"question","truncated":false,"nextOffset":null}])
     );
     let second = client.call(
         "read_session",
@@ -188,7 +188,7 @@ fn pages_local_history_and_excludes_colliding_projects_and_abandoned_branches() 
     );
     assert_eq!(
         second["structuredContent"]["messages"],
-        json!([{"role": "assistant", "text": "The build passed."}])
+        json!([{"role": "assistant", "text": "The build passed.", "messageRef":"answer","truncated":false,"nextOffset":null}])
     );
     assert_eq!(second["structuredContent"]["nextCursor"], Value::Null);
 

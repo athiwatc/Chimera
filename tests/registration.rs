@@ -111,8 +111,8 @@ fn harness_registration_passes_literal_paths_and_propagates_failure() {
             );
             assert_eq!(lines[2 + prefix.len()], "--project");
             assert_eq!(
-                lines[3 + prefix.len()],
-                project.canonicalize().unwrap().to_str().unwrap()
+                fs::canonicalize(lines[3 + prefix.len()]).unwrap(),
+                project.canonicalize().unwrap()
             );
             assert_eq!(lines.len(), prefix.len() + 4);
         }
